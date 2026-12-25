@@ -87,7 +87,9 @@ jobs:
           cmake --build build --parallel
 
       - name: Package bin
-        run: 7z a -snl llama-win-arm64-opencl-8cx.zip .\build\bin\Release\*.exe .\build\bin\Release\*.dll
+        run: |
+          Get-ChildItem .\build\bin | Select-Object Name | ForEach-Object { Write-Host "bin: $($_.Name)" }
+          7z a -snl llama-win-arm64-opencl-8cx.zip .\build\bin\*.exe .\build\bin\*.dll
 
       - name: Upload
         uses: actions/upload-artifact@v4
