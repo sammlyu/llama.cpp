@@ -35,7 +35,7 @@ jobs:
       - name: Harden PATH and verify tools
         run: |
           $env:Path = "C:\ProgramData\chocolatey\bin;C:\Program Files\LLVM\bin;" + $env:Path
-          Set-Content -Path $env:GITHUB_ENV -Value "PATH_ADDON=C:\ProgramData\chocolatey\bin;C:\Program Files\LLVM\bin" -Encoding ascii -Append
+          "PATH=$($env:Path)" | Out-File -FilePath $env:GITHUB_ENV -Encoding ascii -Append
           cmake --version
           ninja --version
           clang --version
