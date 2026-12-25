@@ -1,0 +1,115 @@
+# ---------------------------------------------------------------------------
+#  llama.cpp  ->  Windows ARM64, CPU + OpenCL, armv8.2-a baseline
+#  Target: HUAWEI GK-X5X / Snapdragon 8cx Gen 2 (Cortex-X2 / A78), Adreno A685
+#
+#  WHY THIS EXISTS
+#  - The official win-opencl-adreno / win-cpu-arm64 zips are built with
+#    cmake/arm64-windows-llvm.cmake, which hard-codes "-march=armv8.7-a".
+#    The 8cx Gen 2 is armv8.2-a -> those binaries crash (0xC0000409/0xC000001D).
+#  - This workflow copies that exact proven recipe but lowers the arch to
+#    armv8.2-a+dotprod (safe on every core of the 8cx, keeps the int8-dotprod
+#    speedup), and builds a FULL standalone (CPU + OpenCL) instead of just the
+#    ggml-opencl.dll.
+#
+#  HOW TO USE
+#  1. Create a (free) public GitHub repo, e.g. "llama-build".
+#  2. In it, push the llama.cpp source (or use actions/checkout of ggml-org).
+#     Easiest: make a repo, then commit this file at  .github/workflows/build.yml
+#     and add a single file  src.txt  (content: "use-llama-cpp") so the repo
+#     isn't empty.  The workflow itself clones ggml-org/llama.cpp, so you do NOT
+#     need to upload the source.
+#  3. Push. GitHub runs it for free (public repo -> windows-11-arm / windows-2025
+#     hosted runners are included in the free tier).
+#  4. When the "build" check turns green, open the Actions run -> Artifacts ->
+#     download  llama-win-arm64-opencl-8cx.zip  -> extract on the tablet.
+#
+#  Run on a hosted runner (cross-compile on x64 -> arm64, exactly like the
+#  official CI). You never install a compiler on the tablet.
+# ---------------------------------------------------------------------------
+name: build
+
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    runs-on: windows-2025          # x64 runner; we cross-compile to arm64
+    env:
+      VCPKG: C:\vcpkg
+
+    steps:
+      - name: Clone llama.cpp (pinned to a recent tag)
+        uses: actions/checkout@v4
+        with:
+          repository: ggml-org/llama.cpp
+          # bump this if you want a different build; b13710 is current as of 2026-12-25
+          ref: b13710
+
+      - name: Install Ninja + LLVM (same versions the official CI uses)
+        run: |
+          choco install ninja
+          choco install llvm --version=22.1.8
+          echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
+
+      - name: Build OpenCL headers + ICD loader (arm64)
+        run: |
+          git clone https://github.com/KhronosGroup/OpenCL-Headers
+          cd OpenCL-Headers
+          cmake -B build `
+            -DBUILD_TESTING=OFF `
+            -DOPENCL_HEADERS_BUILD_TESTING=OFF `
+            -DOPENCL_HEADERS_BUILD_CXX_TESTS=OFF `
+            -DCMAKE_INSTALL_PREFIX="$env:RUNNER_TEMP\opencl-arm64-release"
+          cmake --build build --target install
+          cd ..
+          git clone https://github.com/KhronosGroup/OpenCL-ICD-Loader
+          cd OpenCL-ICD-Loader
+          cmake -B build-arm64-release `
+            -A arm64 `
+            -DCMAKE_PREFIX_PATH="$env:RUNNER_TEMP\opencl-arm64-release" `
+            -DCMAKE_INSTALL_PREFIX="$env:RUNNER_TEMP\opencl-arm64-release"
+          cmake --build build-arm64-release --target install --config release
+
+      - name: Write armv8.2-a cross-compile toolchain (copy of the official one, arch lowered)
+        run: |
+          $tc = @"
+          set( CMAKE_SYSTEM_NAME Windows )
+          set( CMAKE_SYSTEM_PROCESSOR arm64 )
+          set( target arm64-pc-windows-msvc )
+          set( CMAKE_C_COMPILER    clang )
+          set( CMAKE_CXX_COMPILER  clang++ )
+          set( CMAKE_C_COMPILER_TARGET   ${target} )
+          set( CMAKE_CXX_COMPILER_TARGET ${target} )
+          set( CMAKE_ASM_COMPILER_TARGET ${target} )
+          set( arch_c_flags "-march=armv8.2-a+dotprod -fvectorize -ffp-model=fast -fno-finite-math-only" )
+          set( warn_c_flags "-Wno-format -Wno-unused-variable -Wno-unused-function -Wno-gnu-zero-variadic-macro-arguments" )
+          set( CMAKE_C_FLAGS_INIT   "${arch_c_flags} ${warn_c_flags}" )
+          set( CMAKE_CXX_FLAGS_INIT "${arch_c_flags} ${warn_c_flags}" )
+          "@
+          Set-Content -Path .\8cx-toolchain.cmake -Value $tc -Encoding utf8
+
+      - name: Configure
+        run: |
+          cmake -S . -B build -G "Ninja Multi-Config" `
+            -DCMAKE_TOOLCHAIN_FILE=8cx-toolchain.cmake `
+            -DCMAKE_PREFIX_PATH="$env:RUNNER_TEMP\opencl-arm64-release" `
+            -DGGML_NATIVE=OFF `
+            -DGGML_OPENCL=ON `
+            -DGGML_OPENCL_USE_ADRENO_KERNELS=ON `
+            -DGGML_OPENCL_ADRENO_BIN_KERNELS_FETCH=OFF `
+            -DBUILD_SHARED_LIBS=OFF `
+            -DLLAMA_BUILD_BORINGSSL=ON
+
+      - name: Build (all targets, Release)
+        run: cmake --build build --config Release --parallel
+
+      - name: Package bin
+        run: |
+          7z a -snl llama-win-arm64-opencl-8cx.zip .\build\bin\Release\*.exe .\build\bin\Release\*.dll
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-win-arm64-opencl-8cx
+          path: llama-win-arm64-opencl-8cx.zip
