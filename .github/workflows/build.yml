@@ -1,17 +1,34 @@
 # ---------------------------------------------------------------------------
-#  llama.cpp  ->  Windows ARM64, CPU + OpenCL, armv8.2-a baseline   (v2 fixed)
+#  llama.cpp  ->  Windows ARM64, CPU + OpenCL, armv8.2-a baseline   (v3)
 #  Target: HUAWEI GK-X5X / Snapdragon 8cx Gen 2 (Cortex-X2 / A78), Adreno A685
 #
-#  Fixes vs v1:
-#   - no PowerShell backtick line-continuations (single-line commands only)
-#   - ninja/clang PATH hardening + explicit version checks
-#   - plain Ninja single-config generator (fewer failure modes than Multi-Config)
-#   - toolchain file existence check before configure
+#  WHY v3 (important change from v2):
+#  - v2 linked ggml-opencl to a STATIC Khronos ICD loader. That loader only
+#    finds ICDs registered in registry VendorPaths keys. On this device the
+#    OpenCLOn12 mapping layer is a *packaged* ICD: the SYSTEM loader
+#    (C:\Windows\System32\OpenCL.dll) sees it (our probe proved it: 2 devices),
+#    but the static loader cannot, and the packaged OpenCLOn12.dll refuses a
+#    normal LoadLibrary outside its package (error 193).
+#  - v3 links ggml-opencl against the SYSTEM OpenCL.dll instead, using the
+#    arm64 OpenCL.lib import library shipped with the Windows SDK (present on
+#    the GitHub runner - no file upload needed). At runtime the exe loads the
+#    exact system loader that already sees both Adreno devices.
+#  - Fallback: if the runner's SDK lacks OpenCL.lib, upload the tablet's
+#    C:\Windows\System32\OpenCL.dll (arm64, ~169 KB) to this repo as
+#    libs/OpenCL.dll and the workflow generates the import library.
+#  - Also: -DBUILD_TESTING=OFF      (no test-*.exe in the zip)
+#           -DGGML_OPENCL_EMBED_KERNELS=ON (kernels compiled into the exe;
+#            no .cl files needed next to the binaries)
 #
 #  HOW TO USE
-#   1. GitHub -> New (public) repo
-#   2. Add file: .github/workflows/build.yml  -> paste this file -> commit
-#   3. Wait for green -> Actions run -> Artifacts -> download the zip
+#   1. Replace .github/workflows/build.yml with this file, commit.
+#   2. Actions -> watch the run -> Artifacts -> download zip.
+#   3. Extract to a NEW folder (e.g. d:\llama-opencl2), run:
+#        llama-cli.exe --list-devices
+#      Expected: an Adreno A685 device on the "OpenCLOn12" platform.
+#   4. If listed, run the bench:
+#        llama-bench.exe -m d:\models\LFM3-1.7B-Q4_K_M.gguf -ngl 0
+#        llama-bench.exe -m d:\models\LFM3-1.7B-Q4_K_M.gguf -ngl 99
 # ---------------------------------------------------------------------------
 name: build
 
@@ -28,6 +45,7 @@ jobs:
         with:
           repository: ggml-org/llama.cpp
           ref: b13710
+          path: llama
 
       - name: Install Ninja + LLVM
         run: choco install ninja && choco install llvm --version=22.1.8
@@ -39,21 +57,30 @@ jobs:
           cmake --version
           ninja --version
           clang --version
-          clang++ --version
+          llvm-dlltool --version
 
-      - name: Build OpenCL headers + ICD loader (arm64)
+      - name: Build OpenCL headers
         run: |
-          $env:Path = "C:\ProgramData\chocolatey\bin;C:\Program Files\LLVM\bin;" + $env:Path
-          git clone https://github.com/KhronosGroup/OpenCL-Headers
+          git clone --depth 1 https://github.com/KhronosGroup/OpenCL-Headers
           cd OpenCL-Headers
           cmake -B build -DBUILD_TESTING=OFF -DOPENCL_HEADERS_BUILD_TESTING=OFF -DOPENCL_HEADERS_BUILD_CXX_TESTS=OFF -DCMAKE_INSTALL_PREFIX="$env:RUNNER_TEMP\opencl-arm64-release"
           cmake --build build --target install
-          cd ..
-          git clone https://github.com/KhronosGroup/OpenCL-ICD-Loader
-          cd OpenCL-ICD-Loader
-          cmake -B build-arm64-release -A arm64 -DCMAKE_PREFIX_PATH="$env:RUNNER_TEMP\opencl-arm64-release" -DCMAKE_INSTALL_PREFIX="$env:RUNNER_TEMP\opencl-arm64-release"
-          cmake --build build-arm64-release --target install --config release
-          Get-ChildItem "$env:RUNNER_TEMP\opencl-arm64-release\bin" | ForEach-Object { Write-Host "opencl: $($_.Name)" }
+          Get-ChildItem "$env:RUNNER_TEMP\opencl-arm64-release\include\CL" | ForEach-Object { Write-Host "hdr: $($_.Name)" }
+
+      - name: Locate arm64 OpenCL import library
+        run: |
+          $lib = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Lib' -Recurse -Filter 'OpenCL.lib' -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match '\\arm64\\' } | Sort-Object FullName -Descending | Select-Object -First 1
+          if ($lib) {
+            $openclLib = $lib.FullName
+          } elseif (Test-Path "$pwd\libs\OpenCL.dll") {
+            llvm-dlltool -D "$pwd\libs\OpenCL.dll" -l "$pwd\libs\libOpenCL.dll.a"
+            if (-not (Test-Path "$pwd\libs\libOpenCL.dll.a")) { throw "import library was not created" }
+            $openclLib = "$pwd\libs\libOpenCL.dll.a"
+          } else {
+            throw "no arm64 OpenCL.lib found in the Windows SDK and no libs/OpenCL.dll in the repo"
+          }
+          Write-Host "OPENCL_LIB = $openclLib"
+          "OPENCL_LIB=$openclLib" | Out-File -FilePath $env:GITHUB_ENV -Encoding ascii -Append
 
       - name: Write armv8.2-a cross-compile toolchain
         run: |
@@ -76,10 +103,10 @@ jobs:
           Write-Host "--- toolchain file created, content: ---"
           Get-Content "$pwd\8cx-toolchain.cmake"
 
-      - name: Configure (single line, no continuations)
+      - name: Configure (system OpenCL loader, armv8.2-a, no tests)
         run: |
           $env:Path = "C:\ProgramData\chocolatey\bin;C:\Program Files\LLVM\bin;" + $env:Path
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$pwd\8cx-toolchain.cmake" -DCMAKE_PREFIX_PATH="$env:RUNNER_TEMP\opencl-arm64-release" -DGGML_NATIVE=OFF -DGGML_OPENCL=ON -DGGML_OPENCL_USE_ADRENO_KERNELS=ON -DGGML_OPENCL_ADRENO_BIN_KERNELS_FETCH=OFF -DBUILD_SHARED_LIBS=OFF -DLLAMA_BUILD_BORINGSSL=ON
+          cmake -S llama -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$pwd\8cx-toolchain.cmake" -DOpenCL_INCLUDE_DIR="$env:RUNNER_TEMP\opencl-arm64-release\include" -DOpenCL_LIBRARY="$env:OPENCL_LIB" -DGGML_NATIVE=OFF -DGGML_OPENCL=ON -DGGML_OPENCL_USE_ADRENO_KERNELS=ON -DGGML_OPENCL_ADRENO_BIN_KERNELS_FETCH=OFF -DGGML_OPENCL_EMBED_KERNELS=ON -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF -DLLAMA_BUILD_BORINGSSL=ON
 
       - name: Build
         run: |
@@ -89,7 +116,7 @@ jobs:
       - name: Package bin
         run: |
           Get-ChildItem .\build\bin | Select-Object Name | ForEach-Object { Write-Host "bin: $($_.Name)" }
-          7z a -snl llama-win-arm64-opencl-8cx.zip .\build\bin\*.exe .\build\bin\*.dll
+          7z a -tzip llama-win-arm64-opencl-8cx.zip .\build\bin\*.exe
 
       - name: Upload
         uses: actions/upload-artifact@v4
