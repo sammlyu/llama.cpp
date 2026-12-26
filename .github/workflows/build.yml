@@ -13,9 +13,10 @@
 #    arm64 OpenCL.lib import library shipped with the Windows SDK (present on
 #    the GitHub runner - no file upload needed). At runtime the exe loads the
 #    exact system loader that already sees both Adreno devices.
-#  - Fallback: if the runner's SDK lacks OpenCL.lib, upload the tablet's
-#    C:\Windows\System32\OpenCL.dll (arm64, ~169 KB) to this repo as
-#    libs/OpenCL.dll and the workflow generates the import library.
+#  - Fallback (used on current runners, whose SDK no longer ships OpenCL.lib):
+#    upload the tablet's C:\Windows\System32\OpenCL.dll (arm64, ~169 KB) to
+#    the REPO ROOT (GitHub web "Add file -> Upload files" cannot create
+#    folders). The workflow generates the import library with llvm-dlltool.
 #  - Also: -DBUILD_TESTING=OFF      (no test-*.exe in the zip)
 #           -DGGML_OPENCL_EMBED_KERNELS=ON (kernels compiled into the exe;
 #            no .cl files needed next to the binaries)
@@ -47,6 +48,11 @@ jobs:
           ref: b13710
           path: llama
 
+      - name: Fetch uploaded files from this repo
+        uses: actions/checkout@v4
+        with:
+          path: myrepo
+
       - name: Install Ninja + LLVM
         run: choco install ninja && choco install llvm --version=22.1.8
 
@@ -72,12 +78,12 @@ jobs:
           $lib = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Lib' -Recurse -Filter 'OpenCL.lib' -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match '\\arm64\\' } | Sort-Object FullName -Descending | Select-Object -First 1
           if ($lib) {
             $openclLib = $lib.FullName
-          } elseif (Test-Path "$pwd\libs\OpenCL.dll") {
-            llvm-dlltool -D "$pwd\libs\OpenCL.dll" -l "$pwd\libs\libOpenCL.dll.a"
-            if (-not (Test-Path "$pwd\libs\libOpenCL.dll.a")) { throw "import library was not created" }
-            $openclLib = "$pwd\libs\libOpenCL.dll.a"
+          } elseif (Test-Path "$pwd\myrepo\OpenCL.dll") {
+            llvm-dlltool -D "$pwd\myrepo\OpenCL.dll" -l "$pwd\myrepo\libOpenCL.dll.a"
+            if (-not (Test-Path "$pwd\myrepo\libOpenCL.dll.a")) { throw "import library was not created" }
+            $openclLib = "$pwd\myrepo\libOpenCL.dll.a"
           } else {
-            throw "no arm64 OpenCL.lib found in the Windows SDK and no libs/OpenCL.dll in the repo"
+            throw "no arm64 OpenCL.lib in the Windows SDK and no OpenCL.dll in the repo - upload C:\Windows\System32\OpenCL.dll to the repo root"
           }
           Write-Host "OPENCL_LIB = $openclLib"
           "OPENCL_LIB=$openclLib" | Out-File -FilePath $env:GITHUB_ENV -Encoding ascii -Append
