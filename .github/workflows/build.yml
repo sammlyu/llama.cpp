@@ -57,7 +57,7 @@ jobs:
           cmake --version
           ninja --version
           clang --version
-          llvm-dlltool --version
+          Write-Host ("llvm-dlltool: " + (Get-Command llvm-dlltool | Select-Object -ExpandProperty Source))
 
       - name: Build OpenCL headers
         run: |
