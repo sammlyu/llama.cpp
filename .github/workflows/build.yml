@@ -14,20 +14,26 @@
 #    the GitHub runner - no file upload needed). At runtime the exe loads the
 #    exact system loader that already sees both Adreno devices.
 #  - Fallback (used on current runners, whose SDK no longer ships OpenCL.lib):
-#    upload the tablet's C:\Windows\System32\OpenCL.dll (arm64, ~169 KB) to
-#    the REPO ROOT (GitHub web "Add file -> Upload files" cannot create
-#    folders). The workflow generates the import library with llvm-dlltool.
+#    upload the file OpenCL.def (from D:\build\OpenCL.def, a 3 KB text file
+#    listing the exports of C:\Windows\System32\OpenCL.dll) to the REPO ROOT
+#    (GitHub web "Add file -> Upload files" cannot create folders). The
+#    workflow then runs:
+#      llvm-dlltool -d OpenCL.def -m arm64 -l libOpenCL.dll.a
+#    (verified: this produces a correct arm64 import lib that links via
+#    lld-link into an exe importing OpenCL.dll from System32 at runtime).
 #  - Also: -DBUILD_TESTING=OFF      (no test-*.exe in the zip)
 #           -DGGML_OPENCL_EMBED_KERNELS=ON (kernels compiled into the exe;
 #            no .cl files needed next to the binaries)
 #
 #  HOW TO USE
-#   1. Replace .github/workflows/build.yml with this file, commit.
-#   2. Actions -> watch the run -> Artifacts -> download zip.
-#   3. Extract to a NEW folder (e.g. d:\llama-opencl2), run:
+#   1. Upload D:\build\OpenCL.def to the repo ROOT (Add file -> Upload files,
+#      rename/keep the name OpenCL.def), commit.
+#   2. Replace .github/workflows/build.yml with this file, commit.
+#   3. Actions -> watch the run -> Artifacts -> download zip.
+#   4. Extract to a NEW folder (e.g. d:\llama-opencl2), run:
 #        llama-cli.exe --list-devices
 #      Expected: an Adreno A685 device on the "OpenCLOn12" platform.
-#   4. If listed, run the bench:
+#   5. If listed, run the bench:
 #        llama-bench.exe -m d:\models\LFM3-1.7B-Q4_K_M.gguf -ngl 0
 #        llama-bench.exe -m d:\models\LFM3-1.7B-Q4_K_M.gguf -ngl 99
 # ---------------------------------------------------------------------------
@@ -73,19 +79,13 @@ jobs:
           cmake --build build --target install
           Get-ChildItem "$env:RUNNER_TEMP\opencl-arm64-release\include\CL" | ForEach-Object { Write-Host "hdr: $($_.Name)" }
 
-      - name: Locate arm64 OpenCL import library
+      - name: Create arm64 OpenCL import library (from uploaded OpenCL.def)
         run: |
-          $lib = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Lib' -Recurse -Filter 'OpenCL.lib' -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match '\\arm64\\' } | Sort-Object FullName -Descending | Select-Object -First 1
-          if ($lib) {
-            $openclLib = $lib.FullName
-          } elseif (Test-Path "$pwd\myrepo\OpenCL.dll") {
-            llvm-dlltool -D "$pwd\myrepo\OpenCL.dll" -l "$pwd\myrepo\libOpenCL.dll.a"
-            if (-not (Test-Path "$pwd\myrepo\libOpenCL.dll.a")) { throw "import library was not created" }
-            $openclLib = "$pwd\myrepo\libOpenCL.dll.a"
-          } else {
-            throw "no arm64 OpenCL.lib in the Windows SDK and no OpenCL.dll in the repo - upload C:\Windows\System32\OpenCL.dll to the repo root"
-          }
-          Write-Host "OPENCL_LIB = $openclLib"
+          if (-not (Test-Path "$pwd\myrepo\OpenCL.def")) { throw "OpenCL.def missing - upload D:\build\OpenCL.def to the repo root" }
+          llvm-dlltool -d "$pwd\myrepo\OpenCL.def" -m arm64 -l "$pwd\myrepo\libOpenCL.dll.a"
+          if (-not (Test-Path "$pwd\myrepo\libOpenCL.dll.a")) { throw "import library was not created" }
+          $openclLib = "$pwd\myrepo\libOpenCL.dll.a"
+          Write-Host "OPENCL_LIB = $openclLib ($((Get-Item $openclLib).Length) bytes)"
           "OPENCL_LIB=$openclLib" | Out-File -FilePath $env:GITHUB_ENV -Encoding ascii -Append
 
       - name: Write armv8.2-a cross-compile toolchain
